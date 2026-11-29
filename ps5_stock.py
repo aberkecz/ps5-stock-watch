@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""PS5 Slim Disc / PS5 Pro restock checker. Python standard library only.
+
+One-shot. Prints a status line per product. Posts the webhook only for a
+confirmed out-of-stock -> in-stock transition (or a first confirmed sighting
+when no state is saved yet).
+
+  python3 ps5_stock.py --dry-run
+  python3 ps5_stock.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+WEBHOOK_URL_DEFAULT = (
+    "https://api2.cursor.sh/automations/webhook/"
+    "f668e2bc-05b6-59e0-b999-37ac433e11d5"
+)
+STATE_PATH_DEFAULT = "state/ps5_stock_state.json"
+REQUEST_TIMEOUT = 5
+BODY_LIMIT = 2_000_000
+# Only paid when something looked in stock. Long enough to drop a blip that
+# dies a second later, short enough to stay inside one billed Actions minute.
+RECHECK_PAUSE = 2
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+# Target's browser document is client-rendered and its RedSky API returns a
+# PerimeterX block from datacenter IPs. The HTML it serves to link-unfurl
+# crawlers includes schema.org Offer availability for parcel shipping.
+TARGET_UA = "Mozilla/5.0 (compatible; Twitterbot/1.0)"
+
+# List-price ceilings. A listing above these is not treated as available.
+MAX_PRICE = {
+    ("ps5_slim_disc", "new"): 649.99,
+    ("ps5_slim_disc", "refurb"): 549.00,
+    ("ps5_pro", "new"): 899.99,
+    ("ps5_pro", "refurb"): 849.00,
+}
+
+SONY_API = (
+    "https://api.direct.playstation.com/commercewebservices/"
+    "ps-direct-us/products/productList?fields=BASIC&productCodes={codes}"
+)
+SONY_PRODUCTS = [
+    {
+        "item": "ps5_slim_disc",
+        "product": "PS5 Slim Disc",
+        "retailer": "PlayStation Direct",
+        "source_key": "playstation_direct",
+        "condition": "refurb",
+        "code": "1000052246",
+        "url": (
+            "https://direct.playstation.com/en-us/buy-consoles/"
+            "certified-refurbished-playstation5-console-model-group-slim"
+        ),
+    },
+    {
+        "item": "ps5_pro",
+        "product": "PS5 Pro",
+        "retailer": "PlayStation Direct",
+        "source_key": "playstation_direct",
+        "condition": "refurb",
+        "code": "1000057525",
+        "url": (
+            "https://direct.playstation.com/en-us/buy-consoles/"
+            "certified-refurbished-playstation5-pro-console"
+        ),
+    },
+    {
+        "item": "ps5_slim_disc",
+        "product": "PS5 Slim Disc",
+        "retailer": "PlayStation Direct",
+        "source_key": "playstation_direct",
+        "condition": "new",
+        "code": "1000049888",
+        "url": "https://direct.playstation.com/en-us/buy-consoles/playstation5-console-1-tb",
+    },
+    {
+        "item": "ps5_pro",
+        "product": "PS5 Pro",
+        "retailer": "PlayStation Direct",
+        "source_key": "playstation_direct",
+        "condition": "new",
+        "code": "1000050805",
+        "url": "https://direct.playstation.com/en-us/buy-consoles/playstation5-pro-console",
+    },
+]
+
+BESTBUY_PRODUCTS = [
+    {
+        "item": "ps5_pro",
+        "product": "PS5 Pro",
+        "retailer": "Best Buy",
+        "source_key": "bestbuy",
+        "condition": "new",
+        "sku": "6601524",
+        "url": "https://www.bestbuy.com/product/playstation-5-pro-console-playstation-5/JXHQ3CX294",
+    },
+]
+
+TARGET_PRODUCTS = [
+    {
+        "item": "ps5_slim_disc",
+        "product": "PS5 Slim Disc",
+        "retailer": "Target",
+        "source_key": "target",
+        "condition": "new",
+        "tcin": "90188801",
+        "url": "https://www.target.com/p/playstation-5-console-slim/-/A-90188801",
+    },
+    {
+        "item": "ps5_pro",
+        "product": "PS5 Pro",
+        "retailer": "Target",
+        "source_key": "target",
+        "condition": "new",
+        "tcin": "93620188",
+        "url": "https://www.target.com/p/playstation-5-pro-console/-/A-93620188",
+    },
+]
+
+IN_STOCK_SCHEMA = {"InStock", "LimitedAvailability", "PreOrder", "PreSale"}
+OUT_STOCK_SCHEMA = {"OutOfStock", "SoldOut", "Discontinued", "InStoreOnly"}
+BB_IN = {"ADD_TO_CART", "BUY_NOW", "PRE_ORDER", "PREORDER"}
+BB_OUT = {"SOLD_OUT", "COMING_SOON", "NOT_AVAILABLE", "CHECK_STORES"}
+
+_SSL = ssl.create_default_context()
+
+
+def log(msg: str) -> None:
+    """Short status line. Never pass the webhook secret or Authorization header."""
+    print(msg, file=sys.stderr, flush=True)
+
+
+def iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def state_key(row: dict[str, Any]) -> str:
+    return f"{row['item']}|{row['source_key']}|{row['condition']}"
+
+
+def blank_row(meta: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+    row = {
+        "item": meta["item"],
+        "product": meta["product"],
+        "retailer": meta["retailer"],
+        "source_key": meta["source_key"],
+        "condition": meta["condition"],
+        "url": meta["url"],
+        "price": None,
+        "in_stock": None,
+        "ok": False,
+        "note": None,
+        "confirmed": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def clean_price(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+    try:
+        price = float(str(value).replace(",", "").replace("$", ""))
+    except (TypeError, ValueError):
+        return None
+    if price <= 0 or price > 5000:
+        return None
+    return round(price, 2)
+
+
+def apply_price_cap(row: dict[str, Any]) -> dict[str, Any]:
+    if row.get("in_stock") is True and row.get("price") is not None:
+        cap = MAX_PRICE.get((row["item"], row["condition"]))
+        price = row["price"]
+        if cap is not None and price > cap + 0.01:
+            row["in_stock"] = False
+            row["note"] = f"listed at {price} above cap {cap}"
+    return row
+
+
+class HttpResult:
+    def __init__(self, status: Optional[int], body: bytes, error: Optional[str] = None):
+        self.status = status
+        self.body = body
+        self.error = error
+
+    def text(self) -> str:
+        data = self.body
+        if data[:2] == b"\x1f\x8b":
+            try:
+                import gzip
+
+                data = gzip.decompress(data)
+            except OSError:
+                pass
+        return data.decode("utf-8", "replace")
+
+
+def http_request(
+    url: str,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    method: str = "GET",
+    data: Optional[bytes] = None,
+    timeout: int = REQUEST_TIMEOUT,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> HttpResult:
+    hdrs = {
+        "User-Agent": BROWSER_UA,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    open_fn = opener.open if opener is not None else urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout, context=_SSL) as resp:
+            return HttpResult(resp.getcode(), resp.read(BODY_LIMIT))
+    except urllib.error.HTTPError as e:
+        body = b""
+        try:
+            body = e.read(8192)
+        except Exception:
+            pass
+        return HttpResult(e.code, body, error=f"http_{e.code}")
+    except Exception as e:
+        timed_out = isinstance(e, TimeoutError) or "timed out" in str(e).lower()
+        return HttpResult(None, b"", error="timeout" if timed_out else type(e).__name__)
+
+
+def failure_row(meta: dict[str, Any], source: str, result: HttpResult) -> dict[str, Any]:
+    if result.error == "timeout" or result.status is None:
+        note = "timeout"
+    elif result.status in (401, 403, 418, 429, 435):
+        note = f"http_{result.status}"
+    else:
+        note = f"http_{result.status or 'error'}"
+    log(f"{source} {note}")
+    return blank_row(meta, note=note)
+
+
+def check_sony() -> list[dict[str, Any]]:
+    codes = ",".join(p["code"] for p in SONY_PRODUCTS)
+    result = http_request(
+        SONY_API.format(codes=codes),
+        headers={
+            "Accept": "application/json",
+            "User-Agent": BROWSER_UA,
+            "Origin": "https://direct.playstation.com",
+            "Referer": "https://direct.playstation.com/en-us/",
+        },
+    )
+    if result.status != 200:
+        log(f"playstation_direct {result.error or 'http_' + str(result.status)}")
+        note = "timeout" if result.error == "timeout" else f"http_{result.status or 'error'}"
+        return [blank_row(m, note=note) for m in SONY_PRODUCTS]
+    try:
+        data = json.loads(result.text())
+    except json.JSONDecodeError:
+        log("playstation_direct bad_json")
+        return [blank_row(m, note="bad_json") for m in SONY_PRODUCTS]
+    if data.get("errors"):
+        log("playstation_direct api_error")
+        return [blank_row(m, note="api_error") for m in SONY_PRODUCTS]
+    by_code = {p.get("code"): p for p in data.get("products") or []}
+    rows = []
+    for meta in SONY_PRODUCTS:
+        product = by_code.get(meta["code"])
+        if not product:
+            rows.append(blank_row(meta, note="missing_from_api"))
+            continue
+        stock = (product.get("stock") or {}).get("stockLevelStatus") or ""
+        price = clean_price((product.get("price") or {}).get("value"))
+        if stock in ("inStock", "lowStock"):
+            in_stock: Optional[bool] = True
+        elif stock in ("outOfStock", "comingSoon"):
+            in_stock = False
+        else:
+            in_stock = None
+        rows.append(
+            apply_price_cap(
+                blank_row(
+                    meta,
+                    price=price,
+                    in_stock=in_stock,
+                    ok=True,
+                    note=stock or None,
+                )
+            )
+        )
+    return rows
+
+
+def check_bestbuy() -> list[dict[str, Any]]:
+    meta = BESTBUY_PRODUCTS[0]
+    sku = meta["sku"]
+    url = "https://www.bestbuy.com/api/3.0/priceBlocks?skus=" + sku
+    result = http_request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": BROWSER_UA,
+            "Referer": "https://www.bestbuy.com/",
+        },
+    )
+    if result.status != 200:
+        return [failure_row(meta, "bestbuy", result)]
+    try:
+        items = json.loads(result.text())
+    except json.JSONDecodeError:
+        log("bestbuy bad_json")
+        return [blank_row(meta, note="bad_json")]
+    match = None
+    if isinstance(items, list):
+        for item in items:
+            node = (item or {}).get("sku") or {}
+            if str(node.get("skuId") or "") == sku:
+                match = node
+                break
+    if not match:
+        return [blank_row(meta, ok=True, in_stock=None, note="no_active_sku")]
+    if match.get("error"):
+        err = str(match.get("error"))
+        note = "sku_inactive" if "INACTIVE" in err or "hidden" in err.lower() else "sku_error"
+        return [blank_row(meta, ok=True, in_stock=None, note=note)]
+    button = ((match.get("buttonState") or {}).get("buttonState") or "").upper()
+    price = clean_price((match.get("price") or {}).get("currentPrice"))
+    condition = (match.get("condition") or "new").lower()
+    if condition not in ("new", ""):
+        return [blank_row(meta, ok=True, in_stock=False, price=price, note=f"condition_{condition}")]
+    path = match.get("url") or ""
+    page = ("https://www.bestbuy.com" + path) if path.startswith("/") else meta["url"]
+    if button in BB_IN:
+        in_stock: Optional[bool] = True
+    elif button in BB_OUT:
+        in_stock = False
+    else:
+        in_stock = None
+    return [
+        apply_price_cap(
+            blank_row(
+                meta,
+                url=page,
+                price=price,
+                in_stock=in_stock,
+                ok=True,
+                note=button or None,
+            )
+        )
+    ]
+
+
+def _walk(node: Any):
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _walk(value)
+
+
+def _schema_name(value: Any) -> str:
+    text = str(value or "")
+    return text.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _offer_for_tcin(data: Any, tcin: str) -> Optional[dict[str, Any]]:
+    for node in _walk(data):
+        if _schema_name(node.get("@type")) != "Product":
+            continue
+        if str(node.get("sku") or "") != tcin:
+            continue
+        offers = node.get("offers") or {}
+        if isinstance(offers, list):
+            offers = offers[0] if offers else {}
+        if isinstance(offers, dict) and offers:
+            return offers
+    return None
+
+
+def _seo_label(text: str) -> Optional[str]:
+    match = re.search(
+        r'data-test="@web/pdp/SeoProductFulfillmentButtonId">\s*([^<]+?)\s*</p>',
+        text,
+    )
+    if not match:
+        return None
+    return match.group(1).strip().lower()
+
+
+def _parse_target_page(meta: dict[str, Any], text: str) -> dict[str, Any]:
+    low = text.lower()
+    if "perimeterx" in low or "access denied" in low or "/blocked" in low:
+        if "application/ld+json" not in low:
+            return blank_row(meta, note="blocked")
+    offer = None
+    for raw in re.findall(
+        r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
+        text,
+        re.S,
+    ):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        offer = _offer_for_tcin(data, meta["tcin"])
+        if offer:
+            break
+    seo = _seo_label(text)
+    if offer is None and seo is None:
+        return blank_row(meta, note="unreadable")
+    availability = _schema_name((offer or {}).get("availability"))
+    delivery = _schema_name((offer or {}).get("availableDeliveryMethod"))
+    price = clean_price((offer or {}).get("price"))
+    if availability in IN_STOCK_SCHEMA:
+        in_stock: Optional[bool] = True
+    elif availability in OUT_STOCK_SCHEMA:
+        in_stock = False
+    elif seo in ("in stock", "pre-order", "preorder", "limited stock"):
+        in_stock = True
+    elif seo in ("out of stock", "sold out", "unavailable"):
+        in_stock = False
+    else:
+        in_stock = None
+    # Shipping, not store pickup. InStoreOnly and a pickup-only method are OOS.
+    if in_stock is True and delivery in ("OnSitePickup", "InStoreOnly"):
+        in_stock = False
+        availability = "pickup_only"
+    if seo == "out of stock" and in_stock is True:
+        in_stock = False
+        availability = "schema_seo_mismatch"
+    note = availability or seo
+    if delivery and note:
+        note = f"{note}; {delivery}"
+    return apply_price_cap(
+        blank_row(meta, price=price, in_stock=in_stock, ok=in_stock is not None, note=note)
+    )
+
+
+def check_target() -> list[dict[str, Any]]:
+    rows = []
+    for meta in TARGET_PRODUCTS:
+        result = http_request(
+            meta["url"],
+            headers={
+                "Accept": "text/html,application/xhtml+xml",
+                "User-Agent": TARGET_UA,
+            },
+        )
+        if result.status != 200:
+            rows.append(failure_row(meta, f"target {meta['tcin']}", result))
+            continue
+        text = result.text()
+        if len(text) < 1000:
+            log(f"target {meta['tcin']} short_body")
+            rows.append(blank_row(meta, note="short_body"))
+            continue
+        row = _parse_target_page(meta, text)
+        if row["note"] in ("blocked", "unreadable"):
+            log(f"target {meta['tcin']} {row['note']}")
+        rows.append(row)
+    return rows
+
+
+CHECKERS = {
+    "playstation_direct": check_sony,
+    "bestbuy": check_bestbuy,
+    "target": check_target,
+}
+
+
+def check_all() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for name, fn in CHECKERS.items():
+        try:
+            rows.extend(fn())
+        except Exception as e:
+            log(f"{name} failed: {type(e).__name__}")
+            metas = {
+                "playstation_direct": SONY_PRODUCTS,
+                "bestbuy": BESTBUY_PRODUCTS,
+                "target": TARGET_PRODUCTS,
+            }[name]
+            rows.extend(blank_row(m, note="error") for m in metas)
+    return rows
+
+
+def confirm_hits(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Re-query only sources that reported in stock. A second miss is not a hit."""
+    if not any(r.get("in_stock") is True for r in rows):
+        return rows
+    time.sleep(RECHECK_PAUSE)
+    fresh: dict[tuple, dict[str, Any]] = {}
+    for source_key in {r["source_key"] for r in rows if r.get("in_stock") is True}:
+        try:
+            checked = CHECKERS[source_key]()
+        except Exception as e:
+            log(f"recheck {source_key} failed: {type(e).__name__}")
+            checked = []
+        for row in checked:
+            fresh[(row["item"], row["source_key"], row["condition"])] = row
+    out = []
+    for row in rows:
+        if row.get("in_stock") is not True:
+            out.append(row)
+            continue
+        second = fresh.get((row["item"], row["source_key"], row["condition"]))
+        if second and second.get("in_stock") is True:
+            second = dict(second)
+            second["confirmed"] = True
+            out.append(second)
+            continue
+        if second and second.get("in_stock") is False:
+            second = dict(second)
+            second["confirmed"] = False
+            log(f"recheck dropped {row['product']} {row['retailer']} {row['condition']}")
+            out.append(second)
+            continue
+        dropped = dict(row)
+        dropped["in_stock"] = None
+        dropped["ok"] = False
+        dropped["confirmed"] = False
+        dropped["note"] = "unconfirmed"
+        log(f"recheck unconfirmed {row['product']} {row['retailer']} {row['condition']}")
+        out.append(dropped)
+    return out
+
+
+def load_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"version": 1, "products": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        log(f"state load failed ({type(e).__name__}); starting fresh")
+        return {"version": 1, "products": {}}
+    if not isinstance(data, dict):
+        return {"version": 1, "products": {}}
+    products = data.get("products")
+    if not isinstance(products, dict):
+        products = {}
+    return {"version": 1, "products": products}
+
+
+def save_state(path: Path, state: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def status_details(row: dict[str, Any]) -> str:
+    condition = "certified refurbished" if row["condition"] == "refurb" else "new"
+    note = row.get("note") or ("inStock" if row.get("in_stock") else "outOfStock")
+    return f"{note}; {condition}"
+
+
+def build_payload(row: dict[str, Any], checked_at: str) -> dict[str, Any]:
+    return {
+        "product": row["product"],
+        "retailer": row["retailer"],
+        "url": row["url"],
+        "price": row.get("price"),
+        "status": status_details(row),
+        "timestamp": checked_at,
+    }
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def post_webhook(payload: dict[str, Any]) -> bool:
+    url = (os.environ.get("PS5_WEBHOOK_URL") or WEBHOOK_URL_DEFAULT).strip()
+    token = (os.environ.get("PS5_WEBHOOK_KEY") or "").strip()
+    label = f"product={payload['product']} retailer={payload['retailer']}"
+    if not url:
+        log(f"webhook skipped: url unset {label}")
+        return False
+    if not token:
+        log(f"webhook skipped: PS5_WEBHOOK_KEY unset {label}")
+        return False
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    # Header is built here and never logged.
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json, */*",
+            "Authorization": "Bearer " + token,
+            "User-Agent": "ps5-stock-watch/1.0",
+        },
+        method="POST",
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=REQUEST_TIMEOUT) as resp:
+            code = resp.getcode()
+            resp.read(4096)
+    except urllib.error.HTTPError as e:
+        log(f"webhook http_{e.code} {label}")
+        try:
+            e.read(256)
+        except Exception:
+            pass
+        return False
+    except Exception as e:
+        log(f"webhook error {type(e).__name__} {label}")
+        return False
+    if code < 200 or code >= 300:
+        log(f"webhook http_{code} {label}")
+        return False
+    log(f"webhook posted http={code} {label}")
+    return True
+
+
+def apply_alerts(
+    state: dict[str, Any],
+    rows: list[dict[str, Any]],
+    checked_at: str,
+    dry_run: bool,
+) -> list[dict[str, Any]]:
+    """Notify on a confirmed in-stock row whose saved state is not already in stock.
+
+    Unknown results keep the previous boolean so a timeout cannot look like a
+    sell-out and re-arm the alert. A failed post leaves the previous boolean
+    too, so the next run retries. Dry-run does not write state.
+    """
+    products = state.setdefault("products", {})
+    notices = []
+    for row in rows:
+        key = state_key(row)
+        prev = products.get(key) if isinstance(products.get(key), dict) else {}
+        prev_in = prev.get("in_stock")
+        current = row.get("in_stock")
+        if current is True and row.get("confirmed") is not True:
+            current = None
+        should = current is True and prev_in is not True
+        payload = build_payload(row, checked_at) if should else None
+        sent = False
+        if should and payload is not None and not dry_run:
+            sent = post_webhook(payload)
+        row["would_notify"] = bool(should)
+        if should:
+            notices.append({"sent": sent, "dry_run": dry_run, "payload": payload})
+        if dry_run:
+            continue
+        if should and sent:
+            record = {"in_stock": True, "last_alert": checked_at}
+        elif should:
+            record = {"in_stock": prev_in, "last_alert": prev.get("last_alert")}
+        elif current is None:
+            record = {"in_stock": prev_in, "last_alert": prev.get("last_alert")}
+        else:
+            record = {"in_stock": current, "last_alert": prev.get("last_alert")}
+        record["last_checked"] = checked_at
+        products[key] = record
+    return notices
+
+
+def status_word(flag: Optional[bool]) -> str:
+    if flag is True:
+        return "in_stock"
+    if flag is False:
+        return "out_of_stock"
+    return "unknown"
+
+
+def run(dry_run: bool) -> dict[str, Any]:
+    checked_at = iso_now()
+    state_path = Path(os.environ.get("PS5_STATE_PATH") or STATE_PATH_DEFAULT)
+    state = load_state(state_path)
+    rows = confirm_hits(check_all())
+    notices = apply_alerts(state, rows, checked_at, dry_run)
+    if not dry_run:
+        save_state(state_path, state)
+    summary = {
+        "checked_at": checked_at,
+        "dry_run": dry_run,
+        "results": [
+            {
+                "product": r["product"],
+                "retailer": r["retailer"],
+                "condition": r["condition"],
+                "url": r["url"],
+                "price": r["price"],
+                "in_stock": r["in_stock"],
+                "status": status_word(r["in_stock"]),
+                "note": r.get("note"),
+                "confirmed": r.get("confirmed"),
+                "would_notify": r.get("would_notify", False),
+            }
+            for r in rows
+        ],
+        "notifications": notices,
+    }
+    for r in summary["results"]:
+        price = "" if r["price"] is None else f"{r['price']:.2f}"
+        extra = " | would_notify" if r["would_notify"] else ""
+        print(
+            f"{r['product']} | {r['retailer']} | {r['condition']} | {r['status']} | {price} | {r['note']}{extra}",
+            flush=True,
+        )
+    print(json.dumps(summary, indent=2), flush=True)
+    return summary
+
+
+def env_dry_run() -> bool:
+    return os.environ.get("PS5_DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="PS5 Slim Disc / Pro restock checker")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print status and skip the webhook. Does not update alert state.",
+    )
+    args = parser.parse_args()
+    dry_run = args.dry_run or env_dry_run()
+    run(dry_run)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

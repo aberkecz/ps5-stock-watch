@@ -1,0 +1,61 @@
+name: PS5 stock watch
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print status only and skip the webhook
+        required: false
+        default: false
+        type: boolean
+
+# A later run waits; it does not start a second checker beside one in progress.
+concurrency:
+  group: ps5-stock-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  check:
+    name: Check PS5 stock
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Checkout checker
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+          sparse-checkout: ps5_stock.py
+          sparse-checkout-cone-mode: false
+
+      - name: Restore alert state
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: state/ps5_stock_state.json
+          key: ps5-stock-state-${{ github.run_id }}
+          restore-keys: |
+            ps5-stock-state-
+
+      - name: Check stock
+        env:
+          PS5_WEBHOOK_URL: https://api2.cursor.sh/automations/webhook/f668e2bc-05b6-59e0-b999-37ac433e11d5
+          PS5_WEBHOOK_KEY: ${{ secrets.PS5_WEBHOOK_KEY }}
+          PS5_STATE_PATH: state/ps5_stock_state.json
+          PS5_DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && '1' || '0' }}
+        run: python3 -u ps5_stock.py
+
+      - name: Save alert state
+        if: always() && github.event.inputs.dry_run != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: state/ps5_stock_state.json
+          key: ps5-stock-state-${{ github.run_id }}
