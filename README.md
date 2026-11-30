@@ -1,6 +1,8 @@
 # PS5 stock watch
 
-GitHub Actions checks US stock for the PS5 Slim Disc and PS5 Pro every 5 minutes and posts to a webhook when a listing is confirmed in stock after being out of stock.
+A GitHub Actions job watches US stock for the PS5 Slim Disc and PS5 Pro. It checks every 3 minutes for about 5 hours 45 minutes, then dispatches itself on `main` so the next run continues the watch. The job timeout is 355 minutes, under the 6 hour runner limit, so the loop can finish and chain instead of being killed.
+
+The schedule `17 * * * *` is a watchdog. It starts a run when the chain has stopped. `workflow_dispatch` starts one by hand. Concurrency group `ps5-stock-watch` allows a single watcher; an extra trigger waits, and a newer waiting run replaces the older one. A failed loop still dispatches the next run. A cancelled run does not.
 
 Sources:
 
@@ -8,9 +10,11 @@ Sources:
 - Best Buy price API: Pro only (SKU 6601524)
 - Target product page: Slim Disc and Pro ship-to-home availability
 
-Retailers that time out or return a bot wall are logged in one line. The job still succeeds, and nothing is posted when nothing new is in stock. The same listing stays quiet while it remains in stock. Alert state is an Actions cache entry, so a later sell-out and restock posts again. The first run has no saved state, so a listing that is already in stock posts once.
+Each request times out after 5 seconds. A listing that looks in stock is checked again after 2 seconds, and the webhook is posted only when that second check is still in stock. A source that fails is one log line. The loop keeps going.
 
-The webhook bearer token is the `PS5_WEBHOOK_KEY` repository secret. The checker never prints it.
+Alert state stays in memory for the run, so a listing that remains in stock alerts once. A sell-out followed by another in-stock check alerts again. When the run ends, that state is saved with `actions/cache` as `ps5-state-<run id>`. The next run restores the newest `ps5-state-` entry, and still accepts a `ps5-stock-state-` entry saved by the previous one-shot job. The first run with no saved state posts once for a listing that is already in stock.
+
+Each pass logs one line: the time and the status of each listing. The webhook bearer token is the `PS5_WEBHOOK_KEY` repository secret. The checker never prints it.
 
 ## Run locally
 
@@ -22,6 +26,12 @@ python3 ps5_stock.py --dry-run
 
 That prints one status line per product and does not post or update alert state.
 
+```bash
+python3 ps5_stock.py --loop
+```
+
+That runs the same 3 minute loop for about 5 hours 45 minutes. `--dry-run` with `--loop` skips the webhook and does not write alert state.
+
 ## Run in Actions
 
-Actions → PS5 stock watch → Run workflow. Leave dry run off to post, or turn it on to print status only. The schedule is `*/5 * * * *` in `.github/workflows/ps5-stock.yml`.
+Actions → PS5 stock watch → Run workflow. Leave dry run off to watch and post. Turn dry run on for a single status pass that does not post, does not save state, and does not start the next run. The workflow file is `.github/workflows/ps5-stock.yml`.

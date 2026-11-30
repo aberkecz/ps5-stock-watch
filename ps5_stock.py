@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """PS5 Slim Disc / PS5 Pro restock checker. Python standard library only.
 
-One-shot. Prints a status line per product. Posts the webhook only for a
-confirmed out-of-stock -> in-stock transition (or a first confirmed sighting
-when no state is saved yet).
+One shot, or a long loop (--loop) that checks every 3 minutes for about
+5h45m. One-shot mode prints a status line per product. Loop mode prints one
+line per pass. Posts the webhook only for a confirmed out-of-stock ->
+in-stock transition (or a first confirmed sighting when no state is saved yet).
 
   python3 ps5_stock.py --dry-run
   python3 ps5_stock.py
+  python3 ps5_stock.py --loop
 """
 
 from __future__ import annotations
@@ -34,6 +36,10 @@ BODY_LIMIT = 2_000_000
 # Only paid when something looked in stock. Long enough to drop a blip that
 # dies a second later, short enough to stay inside one billed Actions minute.
 RECHECK_PAUSE = 2
+# Stay under the 6h Actions job cap (workflow timeout-minutes is 355) so this
+# process can exit, save state, and dispatch the next run.
+LOOP_BUDGET_SECONDS = 5 * 60 * 60 + 45 * 60
+LOOP_INTERVAL_SECONDS = 3 * 60
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -646,7 +652,7 @@ def apply_alerts(
 
     Unknown results keep the previous boolean so a timeout cannot look like a
     sell-out and re-arm the alert. A failed post leaves the previous boolean
-    too, so the next run retries. Dry-run does not write state.
+    too, so the next check retries. Dry-run does not write state.
     """
     products = state.setdefault("products", {})
     notices = []
@@ -663,6 +669,14 @@ def apply_alerts(
         if should and payload is not None and not dry_run:
             sent = post_webhook(payload)
         row["would_notify"] = bool(should)
+        if dry_run and should:
+            row["notify"] = "dry"
+        elif sent:
+            row["notify"] = "sent"
+        elif should:
+            row["notify"] = "failed"
+        else:
+            row["notify"] = ""
         if should:
             notices.append({"sent": sent, "dry_run": dry_run, "payload": payload})
         if dry_run:
@@ -688,14 +702,23 @@ def status_word(flag: Optional[bool]) -> str:
     return "unknown"
 
 
-def run(dry_run: bool) -> dict[str, Any]:
+def state_path() -> Path:
+    return Path(os.environ.get("PS5_STATE_PATH") or STATE_PATH_DEFAULT)
+
+
+def persist_state(path: Path, state: dict[str, Any], dry_run: bool) -> None:
+    if dry_run:
+        return
+    try:
+        save_state(path, state)
+    except OSError as e:
+        log(f"state save failed: {type(e).__name__}")
+
+
+def execute(state: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     checked_at = iso_now()
-    state_path = Path(os.environ.get("PS5_STATE_PATH") or STATE_PATH_DEFAULT)
-    state = load_state(state_path)
     rows = confirm_hits(check_all())
     notices = apply_alerts(state, rows, checked_at, dry_run)
-    if not dry_run:
-        save_state(state_path, state)
     summary = {
         "checked_at": checked_at,
         "dry_run": dry_run,
@@ -716,6 +739,10 @@ def run(dry_run: bool) -> dict[str, Any]:
         ],
         "notifications": notices,
     }
+    return summary, rows
+
+
+def emit_oneshot(summary: dict[str, Any]) -> None:
     for r in summary["results"]:
         price = "" if r["price"] is None else f"{r['price']:.2f}"
         extra = " | would_notify" if r["would_notify"] else ""
@@ -724,7 +751,83 @@ def run(dry_run: bool) -> dict[str, Any]:
             flush=True,
         )
     print(json.dumps(summary, indent=2), flush=True)
+
+
+def run(dry_run: bool) -> dict[str, Any]:
+    path = state_path()
+    state = load_state(path)
+    summary, _rows = execute(state, dry_run)
+    persist_state(path, state, dry_run)
+    emit_oneshot(summary)
     return summary
+
+
+def _seconds_setting(name: str, default: float, ceiling: Optional[float] = None) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        log(f"{name} invalid; using {default:g}")
+        return default
+    if value < 1:
+        log(f"{name} invalid; using {default:g}")
+        return default
+    if ceiling is not None and value > ceiling:
+        log(f"{name} above {ceiling:g}; using {ceiling:g}")
+        return ceiling
+    return value
+
+
+def format_iteration(checked_at: str, rows: list[dict[str, Any]]) -> str:
+    parts = []
+    for row in rows:
+        status = status_word(row.get("in_stock"))
+        notify = row.get("notify")
+        if notify == "sent":
+            status += "+alert"
+        elif notify == "failed":
+            status += "+alert_failed"
+        elif notify == "dry":
+            status += "+would_alert"
+        parts.append(f"{row['product']}/{row['retailer']}/{row['condition']}={status}")
+    return checked_at + " " + " ".join(parts)
+
+
+def run_loop(dry_run: bool) -> int:
+    """Check until the budget is spent. State stays in `state` across passes.
+
+    Source and iteration failures are logged and do not end the loop. The
+    state file is rewritten after each pass so the Actions cache step can
+    publish the latest copy when this process exits.
+    """
+    budget = _seconds_setting("PS5_LOOP_SECONDS", float(LOOP_BUDGET_SECONDS), float(LOOP_BUDGET_SECONDS))
+    interval = _seconds_setting("PS5_INTERVAL_SECONDS", float(LOOP_INTERVAL_SECONDS))
+    path = state_path()
+    state = load_state(path)
+    persist_state(path, state, dry_run)
+    deadline = time.monotonic() + budget
+    iterations = 0
+    log(f"{iso_now()} loop start interval={interval:g}s budget={budget:g}s")
+    while time.monotonic() < deadline:
+        iterations += 1
+        started = time.monotonic()
+        try:
+            summary, rows = execute(state, dry_run)
+            log(format_iteration(summary["checked_at"], rows))
+        except Exception as e:
+            log(f"{iso_now()} iteration failed: {type(e).__name__}")
+        persist_state(path, state, dry_run)
+        next_start = started + interval
+        now = time.monotonic()
+        if next_start >= deadline or now >= deadline:
+            break
+        delay = next_start - now
+        if delay > 0:
+            time.sleep(delay)
+    log(f"{iso_now()} loop end iterations={iterations}")
+    return iterations
 
 
 def env_dry_run() -> bool:
@@ -738,9 +841,17 @@ def main() -> int:
         action="store_true",
         help="Print status and skip the webhook. Does not update alert state.",
     )
+    parser.add_argument(
+        "--loop",
+        action="store_true",
+        help="Check every 3 minutes for about 5h45m, then exit so Actions can chain.",
+    )
     args = parser.parse_args()
     dry_run = args.dry_run or env_dry_run()
-    run(dry_run)
+    if args.loop:
+        run_loop(dry_run)
+    else:
+        run(dry_run)
     return 0
 
 

@@ -2,29 +2,31 @@ name: PS5 stock watch
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # Watchdog only. The job chains itself; this starts a run when the chain has stopped.
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Print status only and skip the webhook
+        description: One pass, status only, no webhook and no chained run
         required: false
         default: false
         type: boolean
 
-# A later run waits; it does not start a second checker beside one in progress.
+# One watcher at a time. A second trigger waits; a newer waiting run replaces the older one.
 concurrency:
   group: ps5-stock-watch
   cancel-in-progress: false
 
 permissions:
-  contents: read
   actions: write
+  contents: read
 
 jobs:
-  check:
-    name: Check PS5 stock
+  watch:
+    name: Watch PS5 stock
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    # 5h55m. The loop stops itself after 5h45m so save and dispatch run before this.
+    timeout-minutes: 355
     steps:
       - name: Checkout checker
         uses: actions/checkout@v4
@@ -40,22 +42,49 @@ jobs:
         continue-on-error: true
         with:
           path: state/ps5_stock_state.json
-          key: ps5-stock-state-${{ github.run_id }}
+          key: ps5-state-${{ github.run_id }}
           restore-keys: |
+            ps5-state-
             ps5-stock-state-
 
-      - name: Check stock
+      - name: Watch stock
         env:
           PS5_WEBHOOK_URL: https://api2.cursor.sh/automations/webhook/f668e2bc-05b6-59e0-b999-37ac433e11d5
           PS5_WEBHOOK_KEY: ${{ secrets.PS5_WEBHOOK_KEY }}
           PS5_STATE_PATH: state/ps5_stock_state.json
+          PS5_LOOP_SECONDS: "20700"
+          PS5_INTERVAL_SECONDS: "180"
           PS5_DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && '1' || '0' }}
-        run: python3 -u ps5_stock.py
+        run: "python3 -u ps5_stock.py ${{ github.event.inputs.dry_run == 'true' && '--dry-run' || '--loop' }}"
 
       - name: Save alert state
-        if: always() && github.event.inputs.dry_run != 'true'
+        if: "always() && github.event.inputs.dry_run != 'true'"
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
           path: state/ps5_stock_state.json
-          key: ps5-stock-state-${{ github.run_id }}
+          key: ps5-state-${{ github.run_id }}
+
+      - name: Dispatch next run
+        if: "always() && !cancelled() && github.event.inputs.dry_run != 'true'"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          code=$(curl -sS -o /tmp/gh-dispatch-body -w "%{http_code}" \
+            -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/ps5-stock.yml/dispatches" \
+            -d '{"ref":"main"}') || {
+              echo "dispatch request failed"
+              exit 1
+            }
+          if [ "$code" -lt 200 ] || [ "$code" -ge 300 ]; then
+            echo "dispatch failed http_${code}"
+            head -c 300 /tmp/gh-dispatch-body || true
+            echo
+            exit 1
+          fi
+          echo "dispatched next run http_${code}"
