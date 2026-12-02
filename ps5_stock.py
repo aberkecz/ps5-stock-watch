@@ -140,6 +140,19 @@ TARGET_PRODUCTS = [
     },
 ]
 
+# Target Austin East, 5621 N IH 35, Austin TX 78723. One store, not the ship-to-home row.
+TARGET_STORE_ID = "1542"
+TARGET_STORE_ZIP = "78723"
+TARGET_STORE_STATE = "TX"
+TARGET_STORE_KEY = "target_store_1542"
+TARGET_STORE_LABEL = "Target (Airport Blvd store) in-store/pickup"
+# Public web key embedded in Target's pages. Not a credential.
+TARGET_KEY = "9f36aeafbe60771e321a7cc95a78140772ab3e96"
+TARGET_FULFILLMENT = (
+    "https://redsky.target.com/redsky_aggregations/v1/web/product_fulfillment_v1"
+)
+STORE_IN_STOCK = {"IN_STOCK", "LIMITED_STOCK"}
+
 IN_STOCK_SCHEMA = {"InStock", "LimitedAvailability", "PreOrder", "PreSale"}
 OUT_STOCK_SCHEMA = {"OutOfStock", "SoldOut", "Discontinued", "InStoreOnly"}
 BB_IN = {"ADD_TO_CART", "BUY_NOW", "PRE_ORDER", "PREORDER"}
@@ -488,10 +501,140 @@ def check_target() -> list[dict[str, Any]]:
     return rows
 
 
+def target_store_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    """Same TCIN and product page as the ship-to-home row, with its own alert key."""
+    return {
+        "item": meta["item"],
+        "product": meta["product"],
+        "retailer": TARGET_STORE_LABEL,
+        "source_key": TARGET_STORE_KEY,
+        "condition": "new",
+        "tcin": meta["tcin"],
+        "url": meta["url"],
+    }
+
+
+def _target_store_url(tcin: str) -> str:
+    return (
+        f"{TARGET_FULFILLMENT}?key={TARGET_KEY}&tcin={tcin}"
+        f"&store_id={TARGET_STORE_ID}&zip={TARGET_STORE_ZIP}"
+        f"&state={TARGET_STORE_STATE}&pricing_store_id={TARGET_STORE_ID}"
+    )
+
+
+def _store_option(data: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return None
+    product = (data.get("data") or {}).get("product") or {}
+    fulfillment = product.get("fulfillment") or {}
+    options = fulfillment.get("store_options") or []
+    if not isinstance(options, list):
+        return None
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        if str(opt.get("location_id")) != TARGET_STORE_ID:
+            continue
+        # A nearby backup (Cedar Park, for example) is not this store.
+        if opt.get("search_response_store_type", "PRIMARY") == "BACKUP":
+            continue
+        return opt
+    return None
+
+
+def _store_qty(opt: dict[str, Any]) -> int:
+    try:
+        return int(float(opt.get("location_available_to_promise_quantity") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fulfillment_price(data: Any) -> Optional[float]:
+    if not isinstance(data, dict):
+        return None
+    product = (data.get("data") or {}).get("product") or {}
+    price = product.get("price")
+    if not isinstance(price, dict):
+        return None
+    return clean_price(price.get("current_retail") or price.get("formatted_current_price"))
+
+
+def parse_target_store(state: Any, meta: dict[str, Any]) -> dict[str, Any]:
+    """One store row from a product_fulfillment_v1 body.
+
+    In stock only when store 1542 itself (not a backup) has pickup or in-store
+    status IN_STOCK or LIMITED_STOCK and a positive quantity. A missing store
+    entry or an unreadable body is unknown. `confirm_hits` rechecks a positive
+    read after 2 seconds before it can alert.
+    """
+    store = target_store_meta(meta)
+    if not isinstance(state, dict):
+        log(f"target_store {meta['tcin']} bad_json")
+        return blank_row(store, note="bad_json")
+    if state.get("errors"):
+        log(f"target_store {meta['tcin']} api_error")
+        return blank_row(store, note="api_error")
+    opt = _store_option(state)
+    if opt is None:
+        log(f"target_store {meta['tcin']} store_not_in_response")
+        return blank_row(store, note="store_not_in_response")
+    qty = _store_qty(opt)
+    statuses: list[str] = []
+    for key in ("in_store_only", "order_pickup", "in_store"):
+        node = opt.get(key)
+        raw = node.get("availability_status") if isinstance(node, dict) else ""
+        status = str(raw or "").upper()
+        if status:
+            statuses.append(status)
+    in_stock = any(status in STORE_IN_STOCK for status in statuses) and qty > 0
+    note = ("/".join(statuses) + " " if statuses else "") + f"qty={qty}"
+    return apply_price_cap(
+        blank_row(
+            store,
+            price=_fulfillment_price(state),
+            in_stock=in_stock,
+            ok=True,
+            note=note,
+        )
+    )
+
+
+def check_target_store() -> list[dict[str, Any]]:
+    """In-store and order-pickup at store 1542, after the ship-to-home check."""
+    rows = []
+    for meta in TARGET_PRODUCTS:
+        store = target_store_meta(meta)
+        try:
+            result = http_request(
+                _target_store_url(meta["tcin"]),
+                headers={
+                    "Accept": "application/json",
+                    "Referer": meta["url"],
+                    "Origin": "https://www.target.com",
+                },
+            )
+        except Exception as e:
+            log(f"target_store {meta['tcin']} failed: {type(e).__name__}")
+            rows.append(blank_row(store, note="error"))
+            continue
+        if result.status != 200:
+            rows.append(failure_row(store, f"target_store {meta['tcin']}", result))
+            continue
+        try:
+            payload = json.loads(result.text())
+        except json.JSONDecodeError:
+            log(f"target_store {meta['tcin']} bad_json")
+            rows.append(blank_row(store, note="bad_json"))
+            continue
+        rows.append(parse_target_store(payload, meta))
+    return rows
+
+
 CHECKERS = {
     "playstation_direct": check_sony,
     "bestbuy": check_bestbuy,
     "target": check_target,
+    TARGET_STORE_KEY: check_target_store,
 }
 
 
@@ -506,6 +649,7 @@ def check_all() -> list[dict[str, Any]]:
                 "playstation_direct": SONY_PRODUCTS,
                 "bestbuy": BESTBUY_PRODUCTS,
                 "target": TARGET_PRODUCTS,
+                TARGET_STORE_KEY: [target_store_meta(m) for m in TARGET_PRODUCTS],
             }[name]
             rows.extend(blank_row(m, note="error") for m in metas)
     return rows
@@ -846,9 +990,14 @@ def main() -> int:
         action="store_true",
         help="Check every 3 minutes for about 5h45m, then exit so Actions can chain.",
     )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Check once and exit. This is the default.",
+    )
     args = parser.parse_args()
     dry_run = args.dry_run or env_dry_run()
-    if args.loop:
+    if args.loop and not args.once:
         run_loop(dry_run)
     else:
         run(dry_run)

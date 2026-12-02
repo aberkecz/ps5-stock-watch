@@ -9,6 +9,7 @@ Sources:
 - PlayStation Direct product API: new and certified refurbished Slim Disc and Pro
 - Best Buy price API: Pro only (SKU 6601524)
 - Target product page: Slim Disc and Pro ship-to-home availability
+- Target store 1542 (Airport Blvd, 5621 N IH 35, Austin TX 78723): Slim Disc and Pro in-store and order pickup. A backup store in that response is ignored. This source has its own alert state (`target_store_1542`), and a positive read is confirmed with the same 2 second recheck before an alert.
 
 Each request times out after 5 seconds. A listing that looks in stock is checked again after 2 seconds, and the webhook is posted only when that second check is still in stock. A source that fails is one log line. The loop keeps going.
 
@@ -21,10 +22,10 @@ Each pass logs one line: the time and the status of each listing. The webhook be
 Python 3 standard library only. No install.
 
 ```bash
-python3 ps5_stock.py --dry-run
+python3 ps5_stock.py --once --dry-run
 ```
 
-That prints one status line per product and does not post or update alert state.
+That prints one status line per product and does not post or update alert state. `--dry-run` alone is the same single pass.
 
 ```bash
 python3 ps5_stock.py --loop
