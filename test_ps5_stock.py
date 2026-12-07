@@ -243,5 +243,104 @@ class MicroCenterParseTest(unittest.TestCase):
         self.assertFalse(by_listing["775361"]["in_stock"])
 
 
+class BestBuyStoreParseTest(unittest.TestCase):
+    def _payload(self, stores, price=899.99, seller="Best Buy"):
+        return {
+            "sku": "6601524",
+            "price": {"currentPrice": price},
+            "sellerName": seller,
+            "stores": stores,
+        }
+
+    def _by_store(self, rows):
+        return {row["listing"].split(":")[1]: row for row in rows}
+
+    def test_pickup_at_list_is_in_stock_for_that_store_only(self):
+        data = self._payload(
+            [
+                {
+                    "storeId": "1153",
+                    "condition": "new",
+                    "pickup": {"available": True},
+                    "inStore": {"available": False},
+                }
+            ]
+        )
+        rows = ps5_stock.parse_bestbuy_stores(data, ps5_stock.BESTBUY_PRODUCTS[0])
+        by_store = self._by_store(rows)
+        self.assertEqual(len(rows), len(ps5_stock.BESTBUY_STORES))
+        self.assertTrue(by_store["1153"]["in_stock"])
+        self.assertEqual(by_store["1153"]["retailer"], "Best Buy Mueller Airport")
+        self.assertIsNone(by_store["204"]["in_stock"])
+        self.assertEqual(by_store["204"]["note"], "store_missing")
+
+    def test_instore_counts_and_open_box_does_not(self):
+        data = self._payload(
+            [
+                {
+                    "storeId": "204",
+                    "pickup": {"available": False},
+                    "inStore": {"available": False},
+                    "openBox": {"available": True, "currentPrice": 749.99, "quantity": 2},
+                },
+                {
+                    "storeId": "178",
+                    "inStore": {"available": True},
+                    "pickup": {"available": False},
+                    "condition": "new",
+                },
+            ]
+        )
+        by_store = self._by_store(ps5_stock.parse_bestbuy_stores(data, ps5_stock.BESTBUY_PRODUCTS[0]))
+        self.assertFalse(by_store["204"]["in_stock"])
+        self.assertTrue(by_store["178"]["in_stock"])
+        self.assertEqual(by_store["178"]["retailer"], "Best Buy Cedar Park")
+        self.assertEqual(by_store["178"]["price"], 899.99)
+
+    def test_five_dollars_over_list_counts_and_more_does_not(self):
+        under = self._payload(
+            [{"storeId": "859", "pickupAvailable": True}],
+            price=904.99,
+        )
+        over = self._payload(
+            [{"storeId": "859", "pickupAvailable": True}],
+            price=905.00,
+        )
+        pro = ps5_stock.BESTBUY_PRODUCTS[0]
+        self.assertTrue(self._by_store(ps5_stock.parse_bestbuy_stores(under, pro))["859"]["in_stock"])
+        self.assertFalse(self._by_store(ps5_stock.parse_bestbuy_stores(over, pro))["859"]["in_stock"])
+
+    def test_missing_price_is_unknown(self):
+        data = {"stores": [{"storeId": "203", "inStoreAvailability": True}]}
+        row = self._by_store(ps5_stock.parse_bestbuy_stores(data, ps5_stock.BESTBUY_PRODUCTS[0]))["203"]
+        self.assertIsNone(row["in_stock"])
+        self.assertEqual(row["note"], "price_missing")
+
+    def test_other_seller_is_not_in_stock(self):
+        data = self._payload(
+            [{"storeId": "2516", "pickup": {"available": True}}],
+            seller="Marketplace Seller",
+        )
+        row = self._by_store(ps5_stock.parse_bestbuy_stores(data, ps5_stock.BESTBUY_PRODUCTS[0]))["2516"]
+        self.assertFalse(row["in_stock"])
+        self.assertEqual(row["note"], "not_bestbuy")
+
+    def test_open_box_condition_is_not_new(self):
+        data = self._payload([{"storeId": "1153", "condition": "open-box", "pickupAvailable": True}])
+        row = self._by_store(ps5_stock.parse_bestbuy_stores(data, ps5_stock.BESTBUY_PRODUCTS[0]))["1153"]
+        self.assertFalse(row["in_stock"])
+        self.assertEqual(row["note"], "not_new")
+
+    def test_slim_and_pro_at_one_store_do_not_share_state(self):
+        pro = ps5_stock.bestbuy_store_meta(ps5_stock.BESTBUY_PRODUCTS[0], ps5_stock.BESTBUY_STORES[0])
+        slim = ps5_stock.bestbuy_store_meta(ps5_stock.BESTBUY_SLIM, ps5_stock.BESTBUY_STORES[0])
+        self.assertNotEqual(ps5_stock.state_key(pro), ps5_stock.state_key(slim))
+        self.assertIn("Mueller Airport", pro["retailer"])
+        self.assertEqual(ps5_stock.BESTBUY_SLIM["sku"], "12700852")
+
+    def test_blocked_page_note(self):
+        self.assertTrue(ps5_stock._is_block_page("<html>Attention Required! | Cloudflare</html>"))
+
+
 if __name__ == "__main__":
     unittest.main()

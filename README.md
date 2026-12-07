@@ -7,7 +7,8 @@ The schedule `17 * * * *` is a watchdog. It starts a run when the chain has stop
 Sources:
 
 - PlayStation Direct product API: new and certified refurbished Slim Disc and Pro
-- Best Buy price API: Pro only (SKU 6601524)
+- Best Buy price API: Pro only (SKU 6601524), national button state
+- Best Buy Austin-area stores, pickup or in-store, new units sold by Best Buy at most $5 over list: Pro SKU `6601524` ($899.99) and Slim Disc SKU `12700852` ($649.99, model 1000049888). Stores are Mueller Airport `1153`, North Austin `203`, Southpark Meadows `2516`, South Austin `204` (the Highway 290 store for Sunset Valley, which has no Best Buy of its own), Round Rock `859`, and Cedar Park `178`. Open-box stock is ignored. Each store and SKU has its own alert state, and the store name is in the alert label. A blocked or unread store is unknown and does not alert.
 - Target product page: Slim Disc and Pro ship-to-home availability
 - Target store 1542 (Airport Blvd, 5621 N IH 35, Austin TX 78723): Slim Disc and Pro in-store and order pickup. A backup store in that response is ignored. This source has its own alert state (`target_store_1542`), and a positive read is confirmed with the same 2 second recheck before an alert.
 - Walmart.com: new PS5 Pro, item `18235967161`, and new PS5 Slim Disc, item `17816601985`. A hit requires Walmart.com as the seller, a price at most $5 over list ($899.99 Pro, $649.99 Slim), and shipping or pickup that can be purchased. Marketplace sellers do not count. A bot wall is unknown and does not alert.
@@ -33,7 +34,7 @@ That prints one status line per product and does not post or update alert state.
 python3 -m unittest test_ps5_stock.py
 ```
 
-That checks the Walmart and Micro Center parsers without calling the network.
+That checks the Walmart, Micro Center, and Best Buy store parsers without calling the network.
 
 ```bash
 python3 ps5_stock.py --loop

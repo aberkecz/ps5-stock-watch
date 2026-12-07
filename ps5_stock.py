@@ -115,9 +115,33 @@ BESTBUY_PRODUCTS = [
         "source_key": "bestbuy",
         "condition": "new",
         "sku": "6601524",
+        "msrp": 899.99,
         "url": "https://www.bestbuy.com/product/playstation-5-pro-console-playstation-5/JXHQ3CX294",
     },
 ]
+
+# Disc Slim, model 1000049888. Best Buy's own SKU for that new console.
+BESTBUY_SLIM = {
+    "item": "ps5_slim_disc",
+    "product": "PS5 Slim Disc",
+    "retailer": "Best Buy",
+    "source_key": "bestbuy",
+    "condition": "new",
+    "sku": "12700852",
+    "msrp": 649.99,
+    "url": "https://www.bestbuy.com/product/playstation-5-slim-console-1tb/JXHQ37TYLC/sku/12700852",
+}
+# Austin proper, plus Round Rock and Cedar Park. Sunset Valley has no store of
+# its own; South Austin (204) at 4970 W Highway 290 is the store on that side.
+BESTBUY_STORES = [
+    {"id": "1153", "name": "Mueller Airport", "zip": "78723"},
+    {"id": "203", "name": "North Austin", "zip": "78759"},
+    {"id": "2516", "name": "Southpark Meadows", "zip": "78748"},
+    {"id": "204", "name": "South Austin", "zip": "78735"},
+    {"id": "859", "name": "Round Rock", "zip": "78664"},
+    {"id": "178", "name": "Cedar Park", "zip": "78613"},
+]
+BESTBUY_STORE_ZIPS = "78723"
 
 TARGET_PRODUCTS = [
     {
@@ -1089,6 +1113,263 @@ def check_microcenter() -> list[dict[str, Any]]:
     return rows
 
 
+def bestbuy_store_meta(product: dict[str, Any], store: dict[str, str]) -> dict[str, Any]:
+    return {
+        "item": product["item"],
+        "product": product["product"],
+        "retailer": f"Best Buy {store['name']}",
+        "source_key": "bestbuy_store",
+        "condition": "new",
+        "listing": f"{product['sku']}:{store['id']}",
+        "sku": product["sku"],
+        "store_id": store["id"],
+        "msrp": product["msrp"],
+        "url": product["url"],
+    }
+
+
+def _bestbuy_store_products() -> list[dict[str, Any]]:
+    rows = []
+    for product in (BESTBUY_PRODUCTS[0], BESTBUY_SLIM):
+        for store in BESTBUY_STORES:
+            rows.append(bestbuy_store_meta(product, store))
+    return rows
+
+
+def _norm_store_id(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.isdigit():
+        return str(int(text))
+    return text
+
+
+def _walk_new_only(node: Any):
+    """Walk JSON, skipping open-box and refurbished branches."""
+    if isinstance(node, dict):
+        yield node
+        for key, value in node.items():
+            folded = str(key).lower().replace("-", "").replace("_", "")
+            if folded in {"openbox", "refurbished", "outlet", "clearance"}:
+                continue
+            yield from _walk_new_only(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _walk_new_only(value)
+
+
+def _bb_store_id(node: dict[str, Any]) -> Optional[str]:
+    for key in ("storeId", "storeID", "locationId"):
+        if node.get(key) not in (None, ""):
+            return _norm_store_id(node.get(key))
+    return None
+
+
+def _bb_direct_available(node: dict[str, Any]) -> Optional[bool]:
+    flags: list[bool] = []
+    for key in ("pickupAvailable", "inStoreAvailability", "instoreAvailability", "ispuAvailable"):
+        if isinstance(node.get(key), bool):
+            flags.append(node[key])
+    for key in ("pickup", "inStore", "instore", "ispu"):
+        child = node.get(key)
+        if isinstance(child, dict) and isinstance(child.get("available"), bool):
+            flags.append(child["available"])
+        elif isinstance(child, bool):
+            flags.append(child)
+    status = str(node.get("availabilityStatus") or node.get("pickupStatus") or "").upper()
+    status = status.replace("-", "_").replace(" ", "_")
+    if status in _CAN_BUY or status in {"INSTOCK", "AVAILABLE_TODAY"}:
+        flags.append(True)
+    elif status in _CANNOT_BUY:
+        flags.append(False)
+    button = node.get("buttonState")
+    if isinstance(button, dict):
+        button = button.get("buttonState")
+    button = str(button or "").upper()
+    if button in BB_IN:
+        flags.append(True)
+    elif button in BB_OUT:
+        flags.append(False)
+    qty = node.get("quantity", node.get("stock", node.get("onHand")))
+    try:
+        qty_n = None if qty is None or qty == "" else float(qty)
+    except (TypeError, ValueError):
+        qty_n = None
+    if qty_n is not None and qty_n <= 0:
+        return False
+    if True in flags:
+        return True
+    if flags:
+        return False
+    return None
+
+
+def _bb_price(data: Any) -> Optional[float]:
+    for node in _walk_new_only(data):
+        if not isinstance(node, dict):
+            continue
+        current = node.get("currentPrice")
+        if isinstance(current, dict):
+            price = clean_price(current.get("price") if current.get("price") is not None else current.get("priceString"))
+            if price is not None:
+                return price
+        for key in ("currentPrice", "salePrice", "regularPrice", "price"):
+            if isinstance(node.get(key), (int, float, str)):
+                price = clean_price(node.get(key))
+                if price is not None and key != "price":
+                    return price
+        if "currentPrice" not in node and isinstance(node.get("price"), (int, float, str)):
+            # A bare price on a store or offer node, not an arbitrary nested amount.
+            if _bb_store_id(node) or "sku" in node:
+                price = clean_price(node.get("price"))
+                if price is not None:
+                    return price
+    return None
+
+
+def _bb_seller_ok(data: Any) -> Optional[bool]:
+    names = []
+    for node in _walk_new_only(data):
+        if not isinstance(node, dict):
+            continue
+        for key in ("sellerName", "soldBy", "seller"):
+            value = node.get(key)
+            if isinstance(value, dict):
+                value = value.get("name")
+            if isinstance(value, str) and value.strip():
+                names.append(value.strip().lower())
+    if not names:
+        return True
+    if any(name in {"best buy", "bestbuy", "bestbuy.com"} or name.startswith("best buy") for name in names):
+        return True
+    return False
+
+
+def _bb_is_new(node: dict[str, Any]) -> Optional[bool]:
+    return _condition_is_new(node.get("condition") or node.get("itemCondition") or "")
+
+
+def parse_bestbuy_stores(data: Any, meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """One row per Austin-area store for a new Best Buy SKU.
+
+    In stock only for pickup or in-store of a new Best Buy unit at most $5
+    over list. Open-box branches are ignored. A store with no availability
+    in the payload is unknown, not out of stock.
+    """
+    wanted = {store["id"]: store for store in BESTBUY_STORES}
+    grouped: dict[str, list[dict[str, Any]]] = {store_id: [] for store_id in wanted}
+    nodes = _walk_new_only(data) if isinstance(data, (dict, list)) else []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        store_id = _bb_store_id(node)
+        if store_id in grouped:
+            grouped[store_id].append(node)
+    price = _bb_price(data)
+    seller_ok = _bb_seller_ok(data)
+    rows = []
+    for store in BESTBUY_STORES:
+        store_meta = bestbuy_store_meta(meta, store)
+        found = grouped[store["id"]]
+        if not found:
+            rows.append(blank_row(store_meta, price=price, note="store_missing"))
+            continue
+        if any(_bb_is_new(node) is False for node in found) and not any(
+            _bb_is_new(node) is True for node in found
+        ):
+            rows.append(blank_row(store_meta, price=price, in_stock=False, ok=True, note="not_new"))
+            continue
+        available: Optional[bool] = None
+        for node in found:
+            if _bb_is_new(node) is False:
+                continue
+            flag = _bb_direct_available(node)
+            if flag is True:
+                available = True
+                break
+            if flag is False and available is None:
+                available = False
+        if seller_ok is False:
+            rows.append(blank_row(store_meta, price=price, in_stock=False, ok=True, note="not_bestbuy"))
+            continue
+        if available is None:
+            rows.append(blank_row(store_meta, price=price, note="unreadable"))
+            continue
+        if available is False:
+            rows.append(blank_row(store_meta, price=price, in_stock=False, ok=True, note="not_in_store"))
+            continue
+        near = _near_list(price, float(meta["msrp"]))
+        if near is None:
+            rows.append(blank_row(store_meta, note="price_missing"))
+            continue
+        if not near:
+            rows.append(
+                blank_row(
+                    store_meta,
+                    price=price,
+                    in_stock=False,
+                    ok=True,
+                    note=f"listed at {price} above list {meta['msrp']}",
+                )
+            )
+            continue
+        rows.append(blank_row(store_meta, price=price, in_stock=True, ok=True, note="pickup_or_instore"))
+    return rows
+
+
+def _bestbuy_store_url(sku: str) -> str:
+    store_ids = ",".join(store["id"] for store in BESTBUY_STORES)
+    return (
+        "https://www.bestbuy.com/fulfillment/buy/v1/fulfillment"
+        f"?skus={sku}&zip={BESTBUY_STORE_ZIPS}&storeIds={store_ids}"
+    )
+
+
+def check_bestbuy_stores() -> list[dict[str, Any]]:
+    """Pickup and in-store at the Austin-area Best Buy stores. Not the national button."""
+    rows = []
+    for product in (BESTBUY_PRODUCTS[0], BESTBUY_SLIM):
+        sku = product["sku"]
+        try:
+            result = http_request(
+                _bestbuy_store_url(sku),
+                headers={
+                    "Accept": "application/json",
+                    "Referer": "https://www.bestbuy.com/",
+                },
+            )
+        except Exception as e:
+            log(f"bestbuy {sku} failed: {type(e).__name__}")
+            for store in BESTBUY_STORES:
+                rows.append(blank_row(bestbuy_store_meta(product, store), note="error"))
+            continue
+        if result.status != 200:
+            if result.error == "timeout" or result.status is None:
+                note = "timeout"
+            elif result.status in (401, 403, 418, 429, 435):
+                note = f"http_{result.status}"
+            else:
+                note = f"http_{result.status or 'error'}"
+            log(f"bestbuy {sku} {note}")
+            for store in BESTBUY_STORES:
+                rows.append(blank_row(bestbuy_store_meta(product, store), note=note))
+            continue
+        text = result.text()
+        if _is_block_page(text):
+            log(f"bestbuy {sku} blocked")
+            for store in BESTBUY_STORES:
+                rows.append(blank_row(bestbuy_store_meta(product, store), note="blocked"))
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            log(f"bestbuy {sku} bad_json")
+            for store in BESTBUY_STORES:
+                rows.append(blank_row(bestbuy_store_meta(product, store), note="bad_json"))
+            continue
+        rows.extend(parse_bestbuy_stores(payload, product))
+    return rows
+
+
 CHECKERS = {
     "playstation_direct": check_sony,
     "bestbuy": check_bestbuy,
@@ -1096,6 +1377,7 @@ CHECKERS = {
     TARGET_STORE_KEY: check_target_store,
     "walmart": check_walmart,
     "microcenter": check_microcenter,
+    "bestbuy_store": check_bestbuy_stores,
 }
 
 
@@ -1113,6 +1395,7 @@ def check_all() -> list[dict[str, Any]]:
                 TARGET_STORE_KEY: [target_store_meta(m) for m in TARGET_PRODUCTS],
                 "walmart": WALMART_PRODUCTS,
                 "microcenter": MICROCENTER_PRODUCTS,
+                "bestbuy_store": _bestbuy_store_products(),
             }[name]
             rows.extend(blank_row(m, note="error") for m in metas)
     return rows
