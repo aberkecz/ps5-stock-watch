@@ -10,6 +10,8 @@ Sources:
 - Best Buy price API: Pro only (SKU 6601524)
 - Target product page: Slim Disc and Pro ship-to-home availability
 - Target store 1542 (Airport Blvd, 5621 N IH 35, Austin TX 78723): Slim Disc and Pro in-store and order pickup. A backup store in that response is ignored. This source has its own alert state (`target_store_1542`), and a positive read is confirmed with the same 2 second recheck before an alert.
+- Walmart.com: new PS5 Pro, item `18235967161`, and new PS5 Slim Disc, item `17816601985`. A hit requires Walmart.com as the seller, a price at most $5 over list ($899.99 Pro, $649.99 Slim), and shipping or pickup that can be purchased. Marketplace sellers do not count. A bot wall is unknown and does not alert.
+- Micro Center Austin (store id 215, 12707 N. Mopac Expy): new PS5 Pro SKUs `995068` and `775361`, and new PS5 Slim Disc SKU `995076`. In-store only. A hit requires the Austin page to show a new-unit count above zero at most $5 over list. Open-box units are ignored. Each SKU has its own alert state. A blocked or unreadable page is unknown and does not alert.
 
 Each request times out after 5 seconds. A listing that looks in stock is checked again after 2 seconds, and the webhook is posted only when that second check is still in stock. A source that fails is one log line. The loop keeps going.
 
@@ -26,6 +28,12 @@ python3 ps5_stock.py --once --dry-run
 ```
 
 That prints one status line per product and does not post or update alert state. `--dry-run` alone is the same single pass.
+
+```bash
+python3 -m unittest test_ps5_stock.py
+```
+
+That checks the Walmart and Micro Center parsers without calling the network.
 
 ```bash
 python3 ps5_stock.py --loop

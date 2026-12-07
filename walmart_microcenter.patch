@@ -1,0 +1,534 @@
+diff --git a/ps5_stock.py b/ps5_stock.py
+index 27dbcb9..428b56e 100644
+--- a/ps5_stock.py
++++ b/ps5_stock.py
+@@ -153,6 +153,81 @@ TARGET_FULFILLMENT = (
+ )
+ STORE_IN_STOCK = {"IN_STOCK", "LIMITED_STOCK"}
+ 
++# At most $5 over list still counts. A higher price is not a hit.
++NEAR_LIST = 5.00
++# Walmart.com's own seller id. Marketplace sellers are not this id.
++WALMART_SELLER_ID = "F55CDC31AB754BB68FE0B39041159D63"
++WALMART_PRODUCTS = [
++    {
++        "item": "ps5_pro",
++        "product": "PS5 Pro",
++        "retailer": "Walmart",
++        "source_key": "walmart",
++        "condition": "new",
++        "item_id": "18235967161",
++        "msrp": 899.99,
++        "url": "https://www.walmart.com/ip/Sony-PlayStation-5-Pro-Console-PS5-Pro/18235967161",
++    },
++    {
++        "item": "ps5_slim_disc",
++        "product": "PS5 Slim Disc",
++        "retailer": "Walmart",
++        "source_key": "walmart",
++        "condition": "new",
++        "item_id": "17816601985",
++        "msrp": 649.99,
++        "url": "https://www.walmart.com/ip/PlayStation-5-Disc-Console-Slim/17816601985",
++    },
++]
++
++# Micro Center Austin, 12707 N. Mopac Expy. storeid 215 renders "Austin Store".
++MC_AUSTIN_STORE_ID = "215"
++MC_AUSTIN_NAME = "austin"
++MICROCENTER_PRODUCTS = [
++    {
++        "item": "ps5_pro",
++        "product": "PS5 Pro",
++        "retailer": "Micro Center Austin (995068)",
++        "source_key": "microcenter",
++        "condition": "new",
++        "listing": "995068",
++        "sku": "995068",
++        "msrp": 899.99,
++        "url": (
++            "https://www.microcenter.com/product/707655/"
++            "sony-playstation-5-pro-console?storeid=215"
++        ),
++    },
++    {
++        "item": "ps5_pro",
++        "product": "PS5 Pro",
++        "retailer": "Micro Center Austin (775361)",
++        "source_key": "microcenter",
++        "condition": "new",
++        "listing": "775361",
++        "sku": "775361",
++        "msrp": 899.99,
++        "url": (
++            "https://www.microcenter.com/product/686643/"
++            "sony-playstation-5-pro-console?storeid=215"
++        ),
++    },
++    {
++        "item": "ps5_slim_disc",
++        "product": "PS5 Slim Disc",
++        "retailer": "Micro Center Austin (995076)",
++        "source_key": "microcenter",
++        "condition": "new",
++        "listing": "995076",
++        "sku": "995076",
++        "msrp": 649.99,
++        "url": (
++            "https://www.microcenter.com/product/707656/"
++            "sony-playstation-5-slim?storeid=215"
++        ),
++    },
++]
++
+ IN_STOCK_SCHEMA = {"InStock", "LimitedAvailability", "PreOrder", "PreSale"}
+ OUT_STOCK_SCHEMA = {"OutOfStock", "SoldOut", "Discontinued", "InStoreOnly"}
+ BB_IN = {"ADD_TO_CART", "BUY_NOW", "PRE_ORDER", "PREORDER"}
+@@ -171,7 +246,11 @@ def iso_now() -> str:
+ 
+ 
+ def state_key(row: dict[str, Any]) -> str:
+-    return f"{row['item']}|{row['source_key']}|{row['condition']}"
++    key = f"{row['item']}|{row['source_key']}|{row['condition']}"
++    listing = str(row.get("listing") or "")
++    if listing:
++        key += "|" + listing
++    return key
+ 
+ 
+ def blank_row(meta: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+@@ -188,6 +267,8 @@ def blank_row(meta: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+         "note": None,
+         "confirmed": False,
+     }
++    if meta.get("listing"):
++        row["listing"] = meta["listing"]
+     row.update(overrides)
+     return row
+ 
+@@ -630,11 +711,391 @@ def check_target_store() -> list[dict[str, Any]]:
+     return rows
+ 
+ 
++def _near_list(price: Optional[float], msrp: float) -> Optional[bool]:
++    if price is None:
++        return None
++    return round(price * 100) <= round(msrp * 100) + round(NEAR_LIST * 100)
++
++
++def _is_block_page(text: str) -> bool:
++    low = text.lower()
++    marks = (
++        "robot or human",
++        "perimeterx",
++        "press & hold",
++        "attention required",
++        "cf-browser-verification",
++        "just a moment",
++        "/blocked",
++        "captcha-delivery",
++    )
++    return any(mark in low for mark in marks)
++
++
++def _script_json(html: str, script_id: str) -> Optional[dict]:
++    match = re.search(
++        rf'<script[^>]*id="{re.escape(script_id)}"[^>]*>(.*?)</script>',
++        html,
++        re.S,
++    )
++    if not match:
++        return None
++    try:
++        data = json.loads(match.group(1))
++    except json.JSONDecodeError:
++        return None
++    return data if isinstance(data, dict) else None
++
++
++def _json_ld_blocks(html: str) -> list[Any]:
++    blocks = []
++    for raw in re.findall(
++        r'<script[^>]*type="application/ld\+json"[^>]*>(.*?)</script>',
++        html,
++        re.S,
++    ):
++        try:
++            blocks.append(json.loads(raw))
++        except json.JSONDecodeError:
++            continue
++    return blocks
++
++
++def _condition_is_new(value: Any) -> Optional[bool]:
++    text = _schema_name(value).upper().replace("-", "_").replace(" ", "_")
++    if not text:
++        return None
++    bad = ("REFURB", "RESTORED", "OPEN_BOX", "OPENBOX", "PREOWNED", "PRE_OWNED", "USED")
++    if any(token in text for token in bad):
++        return False
++    if "NEW" in text:
++        return True
++    return None
++
++
++def _seller_is_walmart(name: Any, seller_id: Any, seller_type: Any) -> Optional[bool]:
++    """True for Walmart.com, False for a named other seller, None if unstated."""
++    kind = str(seller_type or "").strip().upper()
++    if kind in {"EXTERNAL", "MARKETPLACE", "THIRD_PARTY", "3P"}:
++        return False
++    if str(seller_id or "").strip().upper() == WALMART_SELLER_ID:
++        return True
++    if kind in {"INTERNAL", "WMT", "FIRST_PARTY", "1P"}:
++        return True
++    raw = str(name or "").strip().lower()
++    if "marketplace" in raw or "third party" in raw or "third-party" in raw:
++        return False
++    norm = re.sub(r"[^a-z0-9.]", "", raw)
++    if norm in {"walmart.com", "walmart"} or "walmart.com" in raw:
++        return True
++    if raw:
++        return False
++    return None
++
++
++_SHIP_OR_PICKUP = {
++    "SHIPPING",
++    "DELIVERY",
++    "UNSCHEDULED_DELIVERY",
++    "PICKUP",
++    "PICKUP_INSTORE",
++    "STORE_PICKUP",
++    "UNSCHEDULED_PICKUP",
++    "PICKUP_CURBSIDE",
++}
++_CAN_BUY = {"IN_STOCK", "AVAILABLE", "LIMITED", "LIMITED_STOCK"}
++_CANNOT_BUY = {"OUT_OF_STOCK", "NOT_AVAILABLE", "UNAVAILABLE", "SOLD_OUT", "NOT_SOLD"}
++
++
++def _option_purchasable(opt: dict[str, Any]) -> Optional[bool]:
++    kind = str(
++        opt.get("type") or opt.get("fulfillmentType") or opt.get("fulfillmentMethod") or ""
++    ).upper()
++    if kind and kind not in _SHIP_OR_PICKUP:
++        return None
++    status = str(opt.get("availabilityStatus") or opt.get("availability") or "").upper()
++    status = _schema_name(status)
++    qty = opt.get("availableQuantity", opt.get("quantity", opt.get("availableQty")))
++    try:
++        qty_n = None if qty is None or qty == "" else float(qty)
++    except (TypeError, ValueError):
++        qty_n = None
++    if qty_n is not None and qty_n <= 0:
++        return False
++    if status in _CAN_BUY:
++        return True
++    if status in _CANNOT_BUY:
++        return False
++    return None
++
++
++def _status_purchasable(value: Any) -> Optional[bool]:
++    status = _schema_name(value).upper()
++    if status in _CAN_BUY or status in {"INSTOCK", "LIMITEDAVAILABILITY", "PREORDER", "PRESALE"}:
++        return True
++    if status in _CANNOT_BUY or status in {"OUTOFSTOCK", "SOLDOUT", "DISCONTINUED"}:
++        return False
++    return None
++
++
++def _walmart_product(html: str) -> Optional[dict[str, Any]]:
++    data = _script_json(html, "__NEXT_DATA__")
++    if not data:
++        return None
++    node: Any = data
++    for key in ("props", "pageProps", "initialData", "data", "product"):
++        if not isinstance(node, dict) or key not in node:
++            return None
++        node = node[key]
++    return node if isinstance(node, dict) else None
++
++
++def _offer_from_product(product: dict[str, Any]) -> dict[str, Any]:
++    price_info = product.get("priceInfo") if isinstance(product.get("priceInfo"), dict) else {}
++    current = price_info.get("currentPrice") if isinstance(price_info.get("currentPrice"), dict) else {}
++    price = clean_price(current.get("price") if current.get("price") is not None else current.get("priceString"))
++    options = product.get("fulfillmentOptions") or product.get("fulfillmentOptionsList") or []
++    purchasable: Optional[bool] = None
++    if isinstance(options, list):
++        seen = False
++        ok = False
++        for opt in options:
++            if not isinstance(opt, dict):
++                continue
++            flag = _option_purchasable(opt)
++            if flag is None:
++                continue
++            seen = True
++            ok = ok or flag
++        if seen:
++            purchasable = ok
++    if purchasable is None:
++        purchasable = _status_purchasable(product.get("availabilityStatus") or product.get("availability"))
++    condition = _condition_is_new(
++        product.get("itemCondition") or product.get("condition") or product.get("offerType")
++    )
++    seller = _seller_is_walmart(
++        product.get("sellerDisplayName") or product.get("sellerName"),
++        product.get("sellerId") or product.get("catalogSellerId"),
++        product.get("sellerType"),
++    )
++    return {"price": price, "purchasable": purchasable, "condition_new": condition, "seller": seller}
++
++
++def _offers_from_html(html: str) -> list[dict[str, Any]]:
++    found = []
++    for block in _json_ld_blocks(html):
++        for node in _walk(block):
++            if not isinstance(node, dict):
++                continue
++            if _schema_name(node.get("@type")) != "Offer":
++                continue
++            seller = node.get("seller")
++            seller_name = seller.get("name") if isinstance(seller, dict) else seller
++            found.append(
++                {
++                    "price": clean_price(node.get("price")),
++                    "purchasable": _status_purchasable(node.get("availability")),
++                    "condition_new": _condition_is_new(node.get("itemCondition")),
++                    "seller": _seller_is_walmart(seller_name, node.get("sellerId"), None),
++                }
++            )
++    return found
++
++
++def _finish_offer(meta: dict[str, Any], offer: dict[str, Any]) -> dict[str, Any]:
++    """Turn one parsed offer into a row. Unknown stays unknown and does not alert."""
++    price = offer.get("price")
++    purchasable = offer.get("purchasable")
++    seller = offer.get("seller")
++    condition_new = offer.get("condition_new")
++    if purchasable is False:
++        return blank_row(meta, price=price, in_stock=False, ok=True, note="not_purchasable")
++    if condition_new is False:
++        return blank_row(meta, price=price, in_stock=False, ok=True, note="not_new")
++    if seller is False:
++        return blank_row(meta, price=price, in_stock=False, ok=True, note="not_walmart")
++    if purchasable is None or seller is None or condition_new is False:
++        return blank_row(meta, price=price, note="unreadable")
++    near = _near_list(price, float(meta["msrp"]))
++    if near is None:
++        return blank_row(meta, price=price, note="price_missing")
++    if not near:
++        return blank_row(
++            meta,
++            price=price,
++            in_stock=False,
++            ok=True,
++            note=f"listed at {price} above list {meta['msrp']}",
++        )
++    if condition_new is None:
++        # These item ids are the new console. A missing condition is not an open box.
++        pass
++    return blank_row(meta, price=price, in_stock=True, ok=True, note="walmart_new")
++
++
++def parse_walmart(html: str, meta: dict[str, Any]) -> dict[str, Any]:
++    """Walmart.com row for one item id.
++
++    In stock only when Walmart.com itself is selling a new unit, the price is
++    at most $5 over list, and shipping or pickup can be purchased. A bot wall
++    or a page we cannot read is unknown. Marketplace and third-party sellers
++    are not in stock.
++    """
++    if not html or _is_block_page(html):
++        log(f"walmart {meta['item_id']} blocked")
++        return blank_row(meta, note="blocked")
++    product = _walmart_product(html)
++    if product:
++        return _finish_offer(meta, _offer_from_product(product))
++    offers = _offers_from_html(html)
++    if not offers:
++        log(f"walmart {meta['item_id']} unreadable")
++        return blank_row(meta, note="unreadable")
++    walmart_offers = [offer for offer in offers if offer.get("seller") is True]
++    pool = walmart_offers or offers
++    chosen = None
++    for offer in pool:
++        if offer.get("purchasable") is True and offer.get("seller") is not False:
++            chosen = offer
++            break
++    if chosen is None:
++        chosen = pool[0]
++    return _finish_offer(meta, chosen)
++
++
++def check_walmart() -> list[dict[str, Any]]:
++    rows = []
++    for meta in WALMART_PRODUCTS:
++        try:
++            result = http_request(
++                meta["url"],
++                headers={
++                    "Accept": "text/html,application/xhtml+xml",
++                    "Referer": "https://www.walmart.com/",
++                },
++            )
++        except Exception as e:
++            log(f"walmart {meta['item_id']} failed: {type(e).__name__}")
++            rows.append(blank_row(meta, note="error"))
++            continue
++        if result.status != 200:
++            rows.append(failure_row(meta, f"walmart {meta['item_id']}", result))
++            continue
++        rows.append(parse_walmart(result.text(), meta))
++    return rows
++
++
++def _visible_text(html: str) -> str:
++    text = re.sub(r"(?is)<script\b.*?>.*?</script>", " ", html)
++    text = re.sub(r"(?is)<style\b.*?>.*?</style>", " ", text)
++    text = re.sub(r"<[^>]+>", " ", text)
++    text = text.replace("&nbsp;", " ").replace("&#160;", " ")
++    return re.sub(r"\s+", " ", text)
++
++
++def _microcenter_price(html: str, text: str) -> Optional[float]:
++    for pattern in (
++        r'itemprop="price"[^>]*content="([0-9]+(?:\.[0-9]{1,2})?)"',
++        r'content="([0-9]+(?:\.[0-9]{1,2})?)"[^>]*itemprop="price"',
++        r'"price"\s*:\s*"([0-9]+(?:\.[0-9]{1,2})?)"',
++    ):
++        match = re.search(pattern, html, re.I)
++        if match:
++            price = clean_price(match.group(1))
++            if price is not None:
++                return price
++    match = re.search(r"\$\s*([0-9]{2,4})\s*[.]\s*([0-9]{2})", text)
++    if match:
++        return clean_price(f"{match.group(1)}.{match.group(2)}")
++    return None
++
++
++def parse_microcenter(html: str, meta: dict[str, Any]) -> dict[str, Any]:
++    """Austin in-store row. Open-box counts are ignored.
++
++    In stock only when this page is the Austin store, the new-unit count is
++    above zero, and the price is at most $5 over list. Sold out is out of
++    stock. A block, the wrong store, or a missing price on a positive count
++    is unknown.
++    """
++    sku = meta["sku"]
++    if not html or _is_block_page(html):
++        log(f"microcenter {sku} blocked")
++        return blank_row(meta, note="blocked")
++    text = _visible_text(html)
++    stock = re.search(
++        r"(\d+)\s*\+?\s+NEW\s+IN\s+STOCK\s+at\s+(.+?)\s+Store",
++        text,
++        re.I,
++    )
++    sold = re.search(r"SOLD\s+OUT\s+at\s+(.+?)\s+Store", text, re.I)
++    if stock:
++        count = int(stock.group(1))
++        store = stock.group(2)
++    elif sold:
++        count = 0
++        store = sold.group(1)
++    else:
++        log(f"microcenter {sku} unreadable")
++        return blank_row(meta, note="unreadable")
++    if MC_AUSTIN_NAME not in store.lower():
++        log(f"microcenter {sku} wrong_store")
++        return blank_row(meta, note="wrong_store")
++    price = _microcenter_price(html, text)
++    if count <= 0:
++        return blank_row(meta, price=price, in_stock=False, ok=True, note=f"new={count} at {store.strip()}")
++    near = _near_list(price, float(meta["msrp"]))
++    if near is None:
++        log(f"microcenter {sku} price_missing")
++        return blank_row(meta, note="price_missing")
++    if not near:
++        return blank_row(
++            meta,
++            price=price,
++            in_stock=False,
++            ok=True,
++            note=f"listed at {price} above list {meta['msrp']}",
++        )
++    return blank_row(
++        meta,
++        price=price,
++        in_stock=True,
++        ok=True,
++        note=f"new={count} at {store.strip()}",
++    )
++
++
++def check_microcenter() -> list[dict[str, Any]]:
++    rows = []
++    for meta in MICROCENTER_PRODUCTS:
++        try:
++            result = http_request(
++                meta["url"],
++                headers={
++                    "Accept": "text/html,application/xhtml+xml",
++                    "Referer": "https://www.microcenter.com/",
++                    "Cookie": f"storeSelected={MC_AUSTIN_STORE_ID}",
++                },
++            )
++        except Exception as e:
++            log(f"microcenter {meta['sku']} failed: {type(e).__name__}")
++            rows.append(blank_row(meta, note="error"))
++            continue
++        if result.status != 200:
++            rows.append(failure_row(meta, f"microcenter {meta['sku']}", result))
++            continue
++        rows.append(parse_microcenter(result.text(), meta))
++    return rows
++
++
+ CHECKERS = {
+     "playstation_direct": check_sony,
+     "bestbuy": check_bestbuy,
+     "target": check_target,
+     TARGET_STORE_KEY: check_target_store,
++    "walmart": check_walmart,
++    "microcenter": check_microcenter,
+ }
+ 
+ 
+@@ -650,11 +1111,17 @@ def check_all() -> list[dict[str, Any]]:
+                 "bestbuy": BESTBUY_PRODUCTS,
+                 "target": TARGET_PRODUCTS,
+                 TARGET_STORE_KEY: [target_store_meta(m) for m in TARGET_PRODUCTS],
++                "walmart": WALMART_PRODUCTS,
++                "microcenter": MICROCENTER_PRODUCTS,
+             }[name]
+             rows.extend(blank_row(m, note="error") for m in metas)
+     return rows
+ 
+ 
++def _row_id(row: dict[str, Any]) -> tuple:
++    return (row["item"], row["source_key"], row["condition"], str(row.get("listing") or ""))
++
++
+ def confirm_hits(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+     """Re-query only sources that reported in stock. A second miss is not a hit."""
+     if not any(r.get("in_stock") is True for r in rows):
+@@ -668,13 +1135,13 @@ def confirm_hits(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+             log(f"recheck {source_key} failed: {type(e).__name__}")
+             checked = []
+         for row in checked:
+-            fresh[(row["item"], row["source_key"], row["condition"])] = row
++            fresh[_row_id(row)] = row
+     out = []
+     for row in rows:
+         if row.get("in_stock") is not True:
+             out.append(row)
+             continue
+-        second = fresh.get((row["item"], row["source_key"], row["condition"]))
++        second = fresh.get(_row_id(row))
+         if second and second.get("in_stock") is True:
+             second = dict(second)
+             second["confirmed"] = True
